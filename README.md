@@ -1,78 +1,137 @@
 # OCI A1 Capacity Retry Controller
 
-This repository contains a GitHub Actions controller for one OCI Resource Manager stack.
-It checks every five minutes (best effort) and submits at most one Apply job at a time. It retries only when the
-latest Apply job's log clearly contains a recognized host-capacity error. It stops and
-disables its workflow when an instance with the configured display name is found, when
-an Apply succeeds without the expected instance being visible, or when a non-capacity
-failure requires manual attention.
+This repository contains a GitHub Actions controller for a single OCI Resource Manager stack.
+It polls every five minutes (best effort), validates stack and instance state, and submits at most one `APPLY` job at a time **only when live provisioning is explicitly enabled**.
 
-## Important safety notes
+## Safety Guarantees
 
-- This controller does **not** guarantee Oracle capacity will become available.
-- GitHub scheduled runs can be delayed; scheduling is not an exact-time guarantee.
-- The controller never edits the Terraform stack or its variables.
-- The controller never runs `destroy`, deletes instances, or changes networking.
-- The controller treats any instance with the configured display name as a stop condition,
-  regardless of lifecycle state. Review an existing TERMINATED instance manually.
-- The controller fails closed on unknown errors; it does not endlessly retry IAM, quota,
-  Terraform, image, subnet, or other configuration failures.
-- Use a dedicated non-administrator OCI user and narrowly scoped IAM group/policies.
-- Never commit the OCI private key, state files, or Terraform credentials to this repository.
+- **Dual-switch live-provisioning guard:** A real OCI Resource Manager `APPLY` job can be submitted **only** when both `dry_run=false` **and** repository variable `OCI_ENABLE_APPLY=true` are set.
+- **Read-only by default:** Scheduled runs (`schedule`) and missing/false `OCI_ENABLE_APPLY` values never create an Apply job. Manual runs default to `dry_run=true`.
+- **Missing-credential & auth-error protection:** Missing secrets/variables and temporary authentication, authorization, configuration, or API/network errors fail safely (`exit 1`) **without** disabling the scheduled workflow.
+- **Duplicate-instance & active-job protection:** Any existing Compute instance matching `OCI_INSTANCE_DISPLAY_NAME` (in any lifecycle state) stops further Apply attempts and disables the workflow on non-dry runs. Any active Apply job (`ACCEPTED`, `IN_PROGRESS`, `CANCELING`) prevents duplicate submissions.
+- **Fail-closed retry logic:** Only recognized OCI capacity messages (`out of host capacity`, `out of capacity`, `insufficient capacity`, `host capacity is unavailable`, `capacity temporarily unavailable`) qualify for another retry. Ambiguous outcomes (e.g. `SUCCEEDED` with no matching VM, `CANCELED`, or non-capacity failures such as IAM/quota/Terraform errors) disable the workflow for manual review (during non-dry runs).
+- **Non-destructive:** Never edits the Terraform stack or variables, never changes instance shape/OCPU/RAM/image/networking/SSH, and never runs `destroy`.
 
-## GitHub Actions setup
+---
 
-Create these repository **Secrets**:
+## GitHub Actions Setup
 
-- `OCI_USER_OCID`
-- `OCI_TENANCY_OCID`
-- `OCI_FINGERPRINT`
-- `OCI_PRIVATE_KEY_B64` (base64-encoded PEM private key)
-- `OCI_STACK_OCID`
-- `OCI_COMPARTMENT_OCID`
+Configure the following in **GitHub Repository → Settings → Secrets and variables → Actions**.
 
-Create these repository **Variables**:
+### Repository Secrets
 
-- `OCI_REGION` (for example `ap-singapore-1`)
-- `OCI_INSTANCE_DISPLAY_NAME` (for example `my-a1-instance`)
+Create all 6 **Secrets** (never place OCIDs or keys in committed files or normal variables):
 
-After adding the files to the default branch, run the workflow manually once from the Actions tab with `dry_run=true` (the default). This performs read-only checks and does not create an instance. To start provisioning immediately, run it again with `dry_run=false`. Otherwise, the next scheduled run will submit the first Apply job. The recurring schedule runs every five minutes (`2-59/5 * * * *`, at minutes 2, 7, 12, ..., 57 of each hour).
+- `OCI_USER_OCID` — Dedicated automation user OCID
+- `OCI_TENANCY_OCID` — OCI tenancy OCID
+- `OCI_FINGERPRINT` — API signing key fingerprint
+- `OCI_PRIVATE_KEY_B64` — Base64-encoded PEM API signing private key (never commit or share)
+- `OCI_STACK_OCID` — Target OCI Resource Manager stack OCID
+- `OCI_COMPARTMENT_OCID` — Target compartment OCID where the stack and instance live
 
-## OCI permissions expected
+### Repository Variables
 
-For a dedicated group in the default identity domain, the intended policy scope is:
+Create these **Variables**:
+
+- `OCI_REGION` — OCI region identifier (for example `ap-singapore-1`)
+- `OCI_INSTANCE_DISPLAY_NAME` — Exact Compute instance display name created by your stack (for example `my-a1-instance`)
+- `OCI_ENABLE_APPLY` — Safety switch controlling live Apply submissions. Set to `false` initially (default expected value: `false`).
+
+---
+
+## Live-Provisioning Safety Switch (`OCI_ENABLE_APPLY`)
+
+| Trigger / `dry_run` | `OCI_ENABLE_APPLY` | Behavior |
+|---|---|---|
+| Manual (`dry_run=true`) | `false`, unset, or `true` | **Read-only dry run.** Reads stack, checks VM existence, checks job history/logs, reports retry eligibility. Never submits Apply and never disables the workflow. |
+| Scheduled (`schedule`) or Manual (`dry_run=false`) | `false` or unset | **Read-only check.** Performs all checks and logs `LIVE APPLY DISABLED`; never submits Apply. |
+| Scheduled (`schedule`) or Manual (`dry_run=false`) | `true` | **Live retry mode.** Submits at most one `AUTO_APPROVED` Apply job if no VM exists, no Apply is active, and either no Apply exists yet or the latest Apply failed with a recognized capacity error. |
+
+### 1. Run a safe manual dry run
+
+1. Ensure `OCI_ENABLE_APPLY` is `false` (or unset).
+2. Open **Actions → OCI A1 Capacity Retry → Run workflow**.
+3. Leave `dry_run` checked (`true`) and click **Run workflow**.
+4. Confirm the run authenticates, reads the stack, checks Compute instances, inspects Resource Manager jobs, and logs `DRY RUN (dry_run=true): all read-only checks passed.`
+
+### 2. Deliberately enable live provisioning
+
+Only after your manual `dry_run=true` run passes and you have verified the target stack, compartment, and IAM policies:
+
+1. Open **Settings → Secrets and variables → Actions → Variables**.
+2. Set `OCI_ENABLE_APPLY` to `true`.
+3. Either wait for the next five-minute scheduled run (`2-59/5 * * * *`) or manually run **OCI A1 Capacity Retry** with `dry_run` unchecked (`false`).
+
+### 3. Disable live provisioning again
+
+To immediately stop live Apply submissions at any time:
+
+- Set repository variable `OCI_ENABLE_APPLY` back to `false` (scheduled runs return to read-only mode), **or**
+- Disable the workflow in **Actions → OCI A1 Capacity Retry → `...` → Disable workflow**.
+
+---
+
+## Least-Privilege OCI IAM Permissions
+
+Use a dedicated, non-administrator OCI user in a dedicated IAM group (for example `a1-retry-automation`). Never add this user to the `Administrators` group.
+
+### Why `inspect instance-family` is NOT sufficient
+
+Per Oracle's *Details for the Core Services* IAM reference, the Compute `ListInstances` API (`oci compute instance list`) requires the **`INSTANCE_READ`** permission, which maps to the **`read`** verb (`inspect` only covers `INSTANCE_INSPECT`, which cannot list instances because `ListInstances` returns user-provided metadata). To keep privileges minimal, grant `read instances` rather than `read instance-family` (which also grants read access to images, console histories, and volume attachments).
+
+### Phase 1: Read-Only Policy (for Dry-Run Validation)
+
+Attach at the target compartment (or `in tenancy` only if your stack/instance reside in the root compartment):
 
 ```text
-Allow group a1-retry-automation to use orm-stacks in tenancy
-Allow group a1-retry-automation to read orm-jobs in tenancy
-Allow group a1-retry-automation to manage orm-jobs in tenancy where all {target.stack.id = <STACK_OCID>, target.job.operation = 'APPLY'}
-Allow group a1-retry-automation to read instance-family in tenancy
+Allow group a1-retry-automation to read orm-stacks in compartment <COMPARTMENT_NAME>
+Allow group a1-retry-automation to read orm-jobs in compartment <COMPARTMENT_NAME>
+Allow group a1-retry-automation to read instances in compartment <COMPARTMENT_NAME>
 ```
 
-Replace `<STACK_OCID>` with the stack OCID (without angle brackets). Attach this policy at
- the root compartment/tenancy. These statements allow stack use, APPLY job management only
- for the named stack, and read access to Compute instances for existence checking. Because
- the stack/instance is currently in the root compartment, the Compute read permission is
- tenancy-wide. A dedicated automation user should not belong to the Administrators group.
+### Phase 2: Live Apply Policy (when enabling `OCI_ENABLE_APPLY=true`)
 
-The separate `read orm-jobs` statement is required by the controller to inspect job lists and read job logs; the conditional `manage orm-jobs` statement limits job creation/management to APPLY jobs for the specified stack. Review the policy in OCI before use.
+Replace `<COMPARTMENT_NAME>` with your compartment name (or use `in tenancy` only if your resources are in the root compartment) and replace `<STACK_OCID>` with your stack OCID inside **single quotation marks** (required by OCI policy syntax):
 
-## Workflow behavior
+```text
+Allow group a1-retry-automation to use orm-stacks in compartment <COMPARTMENT_NAME>
+Allow group a1-retry-automation to read orm-jobs in compartment <COMPARTMENT_NAME>
+Allow group a1-retry-automation to manage orm-jobs in compartment <COMPARTMENT_NAME> where all {target.stack.id = '<STACK_OCID>', target.job.operation = 'APPLY'}
+Allow group a1-retry-automation to read instances in compartment <COMPARTMENT_NAME>
+```
 
-1. If a matching Compute instance exists, disable the workflow.
-2. If an Apply job is active, wait for the next scheduled run.
-3. If no Apply job exists, submit one Apply job using `AUTO_APPROVED`.
-4. If the latest Apply failed with a recognized capacity message, submit one new attempt.
-5. If the latest Apply failed for any other or unclear reason, disable the workflow and require manual review.
-6. If an Apply succeeded but the matching instance is not visible, disable the workflow and require manual review.
+### Official OCI Policy Limitations & Notes
 
-This is a best-effort capacity retry mechanism, not an Oracle capacity reservation or a guaranteed allocation service.
+1. **`use orm-stacks` cannot be scoped by `target.stack.id`:** Per Oracle's *Details for Resource Manager*, `target.stack.id` and `target.job.operation` are supported variables for the `orm-jobs` resource type only. `CreateJob` requires both `ORM_JOB_MANAGE` (`manage orm-jobs`) and `ORM_STACK_USE` (`use orm-stacks`), so `use orm-stacks` applies at the compartment (or tenancy) scope while job creation/management is strictly locked to `target.stack.id = '<STACK_OCID>'` and `target.job.operation = 'APPLY'`.
+2. **Separate `read orm-jobs` is required:** Oracle's *Securing Resource Manager* documentation notes that an unconditional `read orm-jobs` statement is required for `ListJobs` and `GetJobLogs`, because the conditional `manage orm-jobs` statement uses variables (`target.job.operation`) that do not apply to read/list calls.
+3. **Target infrastructure permissions for Terraform Apply:** Resource Manager runs Terraform `APPLY` using the calling user's IAM permissions. Therefore, during live provisioning, the automation group also needs least-privilege permissions in the target compartment for the resources managed by your Terraform stack (for example `manage instance-family`, `use virtual-network-family`, or `manage volume-family` scoped strictly to `<COMPARTMENT_NAME>`—never tenancy-wide `Administrators`). Test Phase 1 dry-run first before adding Apply permissions.
 
+### Official Oracle Documentation References
 
-## Five-minute schedule and GitHub billing
+- [Details for Resource Manager (IAM Policy Reference)](https://docs.oracle.com/en-us/iaas/Content/Identity/Reference/resourcemanagerpolicyreference.htm)
+- [Securing Resource Manager (IAM Policies)](https://docs.oracle.com/en-us/iaas/Content/Security/Reference/resourcemanager_security.htm)
+- [Details for the Core Services (Compute `instances` / `ListInstances`)](https://docs.oracle.com/en-us/iaas/Content/Identity/Reference/corepolicyreference.htm)
+- [OCI IAM Policy Syntax & Conditions](https://docs.oracle.com/en-us/iaas/Content/Identity/Concepts/policysyntax.htm)
 
-The schedule is `2-59/5 * * * *` (minutes 2, 7, 12, ... 57 each hour). GitHub documents five minutes as the shortest supported schedule interval. Runs are best effort and may be delayed.
+---
 
-For a five-minute schedule there can be about 8,640 runs in a 30-day month. Standard GitHub-hosted runners are free for public repositories; private repositories consume the account's included Actions compute quota and may incur charges after it is exhausted. If choosing a public repository to avoid standard-runner charges, keep all OCI identifiers and credentials in GitHub **Secrets** (not variables or committed files), and do not add untrusted pull-request workflows. The workflow source will be public. GitHub may automatically disable scheduled workflows in public repositories after 60 days without repository activity, so monitor its enabled status.
+## Five-Minute Schedule & GitHub Actions Usage
 
-This package is a starter controller, not a one-click OCI setup. You must still create the OCI automation group/user/API key and IAM policy, create the GitHub repository, configure its secrets/variables, and perform the dry-run manually. Do not set `dry_run=false` until the read-only test passes and the intended stack/compartment have been verified.
+- **Cron expression:** `2-59/5 * * * *` (minutes 2, 7, 12, ..., 57 of every hour UTC). Five minutes is the shortest schedule interval supported by GitHub Actions.
+- **Best-effort execution:** GitHub Actions scheduled runs are queued on a best-effort basis and can be delayed during periods of high load; exact-minute execution is not guaranteed.
+- **Overlap protection:** `concurrency.group: oracle-a1-capacity-retry` with `cancel-in-progress: false` ensures at most one job executes at a time without cancelling an in-flight controller run.
+- **Fast execution & caching:** Required secrets/variables are validated before installing OCI CLI, and `~/.cache/oci-cli-venv` is cached with `actions/cache@v4` so cached runs avoid reinstalling `oci-cli` on every five-minute poll (~15–30 seconds typical runtime when cached vs ~60–90 seconds on a cold cache).
+- **Estimated usage:** Up to ~12 runs/hour, ~288 runs/day, and ~8,640 runs per 30-day month if left running continuously.
+  - **Public repository:** Standard GitHub-hosted `ubuntu-latest` runner minutes are free and unmetered. Keep all OCI identifiers and keys strictly in GitHub **Secrets** and never add untrusted `pull_request` workflows.
+  - **Private repository:** Consumes included Actions minutes (2,000 minutes/month on GitHub Free) — at ~0.25–0.5 min/run cached, 8,640 runs would use ~2,160–4,320 minutes/month and exceed the Free tier quota.
+  - **Cache & inactivity limits:** GitHub enforces a 10 GB per-repository cache limit (the OCI CLI venv cache is well below this, around ~200–350 MB) and automatically disables scheduled workflows in public repositories after **60 days** without repository activity.
+
+---
+
+## Local Validation & Unit Tests
+
+Run the mocked unit test suite locally (no OCI credentials or network calls required):
+
+```bash
+python -B -m unittest discover -s tests -v
+```

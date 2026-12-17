@@ -30,14 +30,62 @@ jobs:
       - name: Check out controller
         uses: actions/checkout@v4
 
+      - name: Validate required credentials and configuration
+        shell: bash
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY_B64: ${{ secrets.OCI_PRIVATE_KEY_B64 }}
+          OCI_STACK_OCID: ${{ secrets.OCI_STACK_OCID }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+          OCI_INSTANCE_DISPLAY_NAME: ${{ vars.OCI_INSTANCE_DISPLAY_NAME }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in \
+            OCI_USER_OCID \
+            OCI_TENANCY_OCID \
+            OCI_FINGERPRINT \
+            OCI_PRIVATE_KEY_B64 \
+            OCI_STACK_OCID \
+            OCI_COMPARTMENT_OCID \
+            OCI_REGION \
+            OCI_INSTANCE_DISPLAY_NAME; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required GitHub secret/variable: $name"
+              missing+=("$name")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Workflow halted due to missing configuration (${missing[*]}). Scheduled workflow remains enabled."
+            exit 1
+          fi
+
+      - name: Detect Python version
+        id: pyver
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "version=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache OCI CLI virtual environment
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/oci-cli-venv
+          key: oci-cli-venv-${{ runner.os }}-py${{ steps.pyver.outputs.version }}-v1
+
       - name: Install OCI CLI
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/oci-cli-venv"
-          "$RUNNER_TEMP/oci-cli-venv/bin/python" -m pip install --disable-pip-version-check --upgrade pip
-          "$RUNNER_TEMP/oci-cli-venv/bin/python" -m pip install --disable-pip-version-check oci-cli
-          echo "$RUNNER_TEMP/oci-cli-venv/bin" >> "$GITHUB_PATH"
+          VENV_DIR="$HOME/.cache/oci-cli-venv"
+          if [ ! -x "$VENV_DIR/bin/oci" ]; then
+            python3 -m venv "$VENV_DIR"
+            "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check --no-input oci-cli
+          fi
+          echo "$VENV_DIR/bin" >> "$GITHUB_PATH"
 
       - name: Configure OCI API signing-key authentication
         shell: bash
@@ -49,15 +97,17 @@ jobs:
           OCI_REGION: ${{ vars.OCI_REGION }}
         run: |
           set -euo pipefail
-          for name in OCI_USER_OCID OCI_TENANCY_OCID OCI_FINGERPRINT OCI_PRIVATE_KEY_B64 OCI_REGION; do
-            if [ -z "${!name:-}" ]; then
-              echo "::error::Missing required GitHub secret/variable: $name"
-              exit 1
-            fi
-          done
-
           mkdir -p "$HOME/.oci"
-          printf '%s' "$OCI_PRIVATE_KEY_B64" | base64 --decode > "$HOME/.oci/oci_api_key.pem"
+          if ! printf '%s' "$OCI_PRIVATE_KEY_B64" | tr -d '[:space:]' | base64 --decode > "$HOME/.oci/oci_api_key.pem"; then
+            rm -f "$HOME/.oci/oci_api_key.pem"
+            echo "::error::Failed to base64-decode OCI_PRIVATE_KEY_B64. Scheduled workflow remains enabled."
+            exit 1
+          fi
+          if [ ! -s "$HOME/.oci/oci_api_key.pem" ]; then
+            rm -f "$HOME/.oci/oci_api_key.pem"
+            echo "::error::Decoded OCI API private key is empty. Scheduled workflow remains enabled."
+            exit 1
+          fi
           chmod 600 "$HOME/.oci/oci_api_key.pem"
 
           cat > "$HOME/.oci/config" <<EOF
@@ -80,12 +130,13 @@ jobs:
           OCI_STACK_OCID: ${{ secrets.OCI_STACK_OCID }}
           OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
           OCI_INSTANCE_DISPLAY_NAME: ${{ vars.OCI_INSTANCE_DISPLAY_NAME }}
+          OCI_ENABLE_APPLY: ${{ vars.OCI_ENABLE_APPLY }}
           OCI_RETRY_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
         run: |
           set -euo pipefail
           python3 scripts/retry.py
 
-      - name: Disable this workflow after success or a non-retryable error
+      - name: Disable this workflow after VM creation or non-retryable Apply failure
         if: ${{ always() && steps.controller.outputs.disable == 'true' }}
         shell: bash
         env:
