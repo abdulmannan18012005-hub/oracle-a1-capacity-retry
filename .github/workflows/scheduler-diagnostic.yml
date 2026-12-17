@@ -1,0 +1,24 @@
+name: Scheduler Diagnostic
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    name: Print GitHub Actions scheduler diagnostic
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Print scheduler diagnostic information
+        shell: bash
+        run: |
+          echo "UTC timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          echo "GitHub event name: ${GITHUB_EVENT_NAME}"
+          echo "Workflow name: ${GITHUB_WORKFLOW}"
+          echo "Commit SHA: ${GITHUB_SHA}"
+          echo "Scheduler diagnostic completed successfully."
