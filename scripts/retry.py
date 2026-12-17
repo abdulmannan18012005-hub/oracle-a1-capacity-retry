@@ -4,8 +4,9 @@
 Exit behavior:
 - Normal exit (0): wait for the next scheduled run, an Apply job is in progress,
   dry_run=true, or OCI_ENABLE_APPLY != true.
-- Failure without disabling (1): missing credentials/configuration or temporary
-  authentication, authorization, configuration, or transient OCI/network errors.
+- Failure without disabling (1): missing credentials/configuration, temporary
+  authentication, authorization, configuration, transient OCI/network errors,
+  or missing/malformed OCI response data.
 - Disable workflow (0 or 1 with disable=true): an instance already exists, a
   previous Apply succeeded without creating the expected instance, or an Apply
   job failed for a non-capacity reason (only when dry_run=false).
@@ -23,6 +24,14 @@ import sys
 from typing import Any, NoReturn
 
 ACTIVE_STATES = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
+KNOWN_JOB_OPERATIONS = {
+    "PLAN",
+    "APPLY",
+    "DESTROY",
+    "IMPORT_TF_STATE",
+    "PLAN_ROLLBACK",
+    "APPLY_ROLLBACK",
+}
 CAPACITY_MARKERS = (
     "out of host capacity",
     "out of capacity",
@@ -68,9 +77,11 @@ def parse_enable_apply(value: str | None) -> bool:
 
 
 def parse_dry_run(value: str | None) -> bool:
-    """Return False only for explicit false-like strings; fail safe to True."""
-    normalized = (value or "").strip().lower()
-    if normalized in {"", "false", "0", "no", "off"}:
+    """Return False only for explicit false, 0, no, or off; fail safe to True."""
+    if value is None:
+        return True
+    normalized = value.strip().lower()
+    if normalized in {"false", "0", "no", "off"}:
         return False
     return True
 
@@ -119,7 +130,7 @@ def required_env(name: str) -> str:
     return value
 
 
-def run_oci(args: list[str]) -> tuple[dict[str, Any] | None, str | None]:
+def run_oci(args: list[str], *, allow_empty_list: bool = False) -> tuple[dict[str, Any] | None, str | None]:
     """Run an OCI CLI command with JSON output and bounded sanitized diagnostics."""
     command = ["oci", *args, "--output", "json"]
     try:
@@ -129,15 +140,71 @@ def run_oci(args: list[str]) -> tuple[dict[str, Any] | None, str | None]:
     if result.returncode != 0:
         diagnostic = result.stderr or result.stdout or "OCI CLI returned a non-zero exit code."
         return None, sanitize_diagnostic(diagnostic)
+
+    stdout = result.stdout.strip()
+    if not stdout:
+        if allow_empty_list:
+            return {"data": []}, None
+        return None, "OCI CLI returned an empty response."
+
     try:
-        return json.loads(result.stdout or "{}"), None
+        parsed = json.loads(stdout)
     except json.JSONDecodeError:
         return None, "OCI CLI returned a response that was not valid JSON."
+
+    if not isinstance(parsed, dict):
+        return None, "OCI CLI returned a JSON value that was not an object."
+
+    return parsed, None
 
 
 def field(obj: dict[str, Any], kebab: str, snake: str) -> Any:
     """Read an OCI JSON field in either kebab-case or snake_case."""
     return obj.get(kebab, obj.get(snake))
+
+
+def validate_stack_response(payload: Any) -> dict[str, Any]:
+    """Validate stack get payload and require an ACTIVE lifecycle state."""
+    if not isinstance(payload, dict):
+        fail_without_disable(
+            "OCI Resource Manager stack response data is missing or malformed. "
+            "No Apply job was submitted; workflow remains enabled."
+        )
+    stack_obj = payload.get("data")
+    if not isinstance(stack_obj, dict) or not stack_obj:
+        fail_without_disable(
+            "OCI Resource Manager stack response data is missing or malformed. "
+            "No Apply job was submitted; workflow remains enabled."
+        )
+    raw_state = field(stack_obj, "lifecycle-state", "lifecycle_state")
+    if not isinstance(raw_state, str) or not raw_state.strip():
+        fail_without_disable(
+            "Target OCI Resource Manager stack lifecycle-state is missing or malformed. "
+            "No Apply job was submitted; workflow remains enabled."
+        )
+    stack_state = raw_state.strip().upper()
+    if stack_state != "ACTIVE":
+        fail_without_disable(
+            f"Target OCI Resource Manager stack is in state '{stack_state}' instead of ACTIVE. "
+            "No Apply job was submitted; workflow remains enabled."
+        )
+    return stack_obj
+
+
+def validate_list_response(payload: Any, *, resource_name: str) -> list[dict[str, Any]]:
+    """Validate OCI CLI list payload structure and ensure every item is a dict."""
+    if not isinstance(payload, dict) or "data" not in payload or not isinstance(payload["data"], list):
+        fail_without_disable(
+            f"OCI {resource_name} response data is missing or malformed. "
+            "No Apply job was submitted; workflow remains enabled."
+        )
+    items = payload["data"]
+    if not all(isinstance(item, dict) for item in items):
+        fail_without_disable(
+            f"OCI {resource_name} response data is missing or malformed. "
+            "No Apply job was submitted; workflow remains enabled."
+        )
+    return items
 
 
 def capacity_error(text: str) -> bool:
@@ -153,19 +220,56 @@ def is_auth_or_config_or_transient_error(text: str) -> bool:
 
 
 def extract_apply_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Filter APPLY jobs and sort newest-first by creation time."""
+    """Validate job classification, filter APPLY jobs, and sort newest-first."""
     apply_jobs: list[dict[str, Any]] = []
     for job in jobs:
         if not isinstance(job, dict):
-            continue
+            fail_without_disable(
+                "Resource Manager job list contains a malformed entry and cannot be reliably classified. "
+                "No Apply job was submitted; workflow remains enabled."
+            )
         operation = job.get("operation")
         if not operation:
-            details = field(job, "job-operation-details", "job_operation_details") or {}
+            details = field(job, "job-operation-details", "job_operation_details")
+            if details is not None and not isinstance(details, dict):
+                fail_without_disable(
+                    "Resource Manager job contains malformed job-operation-details and cannot be reliably classified. "
+                    "No Apply job was submitted; workflow remains enabled."
+                )
             operation = details.get("operation") if isinstance(details, dict) else None
-        if str(operation or "").upper() == "APPLY":
+
+        if not isinstance(operation, str) or not operation.strip():
+            fail_without_disable(
+                "Resource Manager job list contains a job with a missing or unrecognized operation "
+                "and cannot be reliably classified. No Apply job was submitted; workflow remains enabled."
+            )
+
+        op_upper = operation.strip().upper()
+        if op_upper not in KNOWN_JOB_OPERATIONS:
+            fail_without_disable(
+                f"Resource Manager job list contains an unrecognized job operation ('{op_upper}') "
+                "and cannot be reliably classified. No Apply job was submitted; workflow remains enabled."
+            )
+
+        if op_upper == "APPLY":
+            job_id = job.get("id")
+            job_state = field(job, "lifecycle-state", "lifecycle_state")
+            created_at = field(job, "time-created", "time_created")
+            if (
+                not isinstance(job_id, str)
+                or not job_id.strip()
+                or not isinstance(job_state, str)
+                or not job_state.strip()
+                or not isinstance(created_at, str)
+                or not created_at.strip()
+            ):
+                fail_without_disable(
+                    "Resource Manager APPLY job record is incomplete (missing id, lifecycle-state, or time-created) "
+                    "and cannot be reliably classified. No Apply job was submitted; workflow remains enabled."
+                )
             apply_jobs.append(job)
 
-    apply_jobs.sort(key=lambda item: str(field(item, "time-created", "time_created") or ""), reverse=True)
+    apply_jobs.sort(key=lambda item: str(field(item, "time-created", "time_created")).strip(), reverse=True)
     return apply_jobs
 
 
@@ -187,21 +291,13 @@ def main() -> None:
     stack_data, error = run_oci([
         "resource-manager", "stack", "get",
         "--stack-id", stack_id,
-    ])
+    ], allow_empty_list=False)
     if error:
         fail_without_disable(
             "Could not read OCI Resource Manager stack. Workflow remains enabled so temporary "
             f"auth/config/network issues can be fixed without disabling the schedule. No Apply job was submitted. OCI error: {error}"
         )
-
-    stack_obj = (stack_data or {}).get("data", {}) or {}
-    if isinstance(stack_obj, dict):
-        stack_state = str(field(stack_obj, "lifecycle-state", "lifecycle_state") or "").upper()
-        if stack_state and stack_state != "ACTIVE":
-            fail_without_disable(
-                f"Target OCI Resource Manager stack is in state '{stack_state}' instead of ACTIVE. "
-                "No Apply job was submitted; workflow remains enabled."
-            )
+    validate_stack_response(stack_data)
 
     print("Checking whether the target Compute instance already exists...")
     instance_data, error = run_oci([
@@ -209,14 +305,14 @@ def main() -> None:
         "--compartment-id", compartment_id,
         "--display-name", display_name,
         "--all",
-    ])
+    ], allow_empty_list=True)
     if error:
         fail_without_disable(
             "Could not list Compute instances. No Apply job was submitted; workflow remains enabled "
             f"to avoid disabling on temporary auth/config errors. OCI error: {error}"
         )
 
-    instances = (instance_data or {}).get("data", []) or []
+    instances = validate_list_response(instance_data, resource_name="Compute instance list")
     if instances:
         states = sorted({str(field(item, "lifecycle-state", "lifecycle_state") or "UNKNOWN") for item in instances})
         stop_and_disable(
@@ -233,19 +329,20 @@ def main() -> None:
         "--sort-by", "TIMECREATED",
         "--sort-order", "DESC",
         "--limit", "50",
-    ])
+    ], allow_empty_list=True)
     if error:
         fail_without_disable(
             "Could not list Resource Manager jobs. No Apply job was submitted; workflow remains enabled "
             f"to avoid disabling on temporary auth/config errors. OCI error: {error}"
         )
 
-    apply_jobs = extract_apply_jobs((jobs_data or {}).get("data", []) or [])
+    jobs = validate_list_response(jobs_data, resource_name="Resource Manager job list")
+    apply_jobs = extract_apply_jobs(jobs)
 
     for job in apply_jobs:
-        state = str(field(job, "lifecycle-state", "lifecycle_state") or "UNKNOWN").upper()
+        state = str(field(job, "lifecycle-state", "lifecycle_state")).strip().upper()
         if state in ACTIVE_STATES:
-            job_id = job.get("id", "unknown")
+            job_id = str(job["id"]).strip()
             print(f"An Apply job is already active ({state}; {job_id}). No duplicate job will be created.")
             return
 
@@ -253,8 +350,8 @@ def main() -> None:
     eligibility_reason = "No previous Apply job exists for this stack; an initial Apply attempt would be eligible."
 
     if latest:
-        latest_state = str(field(latest, "lifecycle-state", "lifecycle_state") or "UNKNOWN").upper()
-        latest_id = str(latest.get("id") or "")
+        latest_state = str(field(latest, "lifecycle-state", "lifecycle_state")).strip().upper()
+        latest_id = str(latest["id"]).strip()
 
         if latest_state == "SUCCEEDED":
             stop_and_disable(
@@ -265,27 +362,23 @@ def main() -> None:
             )
 
         if latest_state == "FAILED":
-            if not latest_id:
-                stop_and_disable(
-                    "The latest Apply job is FAILED but its job ID is missing. Manual review is required.",
-                    failed=True,
-                    dry_run=dry_run,
-                )
             logs_data, error = run_oci([
                 "resource-manager", "job", "get-job-logs",
                 "--job-id", latest_id,
                 "--all",
-            ])
+            ], allow_empty_list=True)
             if error:
                 fail_without_disable(
                     f"Could not read logs for failed Apply job {latest_id}. No Apply job was submitted; "
                     f"workflow remains enabled so temporary auth/API issues do not disable it. OCI error: {error}"
                 )
-            entries = (logs_data or {}).get("data", []) or []
+            entries = validate_list_response(
+                logs_data,
+                resource_name=f"Resource Manager job logs ({latest_id})",
+            )
             messages = "\n".join(
                 str(entry.get("message", ""))
                 for entry in entries
-                if isinstance(entry, dict)
             )
             if not capacity_error(messages):
                 stop_and_disable(
@@ -336,7 +429,7 @@ def main() -> None:
         "--stack-id", stack_id,
         "--execution-plan-strategy", "AUTO_APPROVED",
         "--display-name", "A1 capacity retry - GitHub Actions",
-    ])
+    ], allow_empty_list=False)
     if error:
         if capacity_error(error):
             print("Oracle returned a capacity-related error while creating the Apply job. The next scheduled run will retry.")

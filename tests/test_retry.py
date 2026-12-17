@@ -38,7 +38,7 @@ class RetryControllerTests(unittest.TestCase):
     ) -> tuple[int, str, str, list[list[str]]]:
         calls: list[list[str]] = []
 
-        def default_oci(args: list[str]):
+        def default_oci(args: list[str], **_kwargs):
             calls.append(args)
             if oci_side_effect is not None:
                 return oci_side_effect(args)
@@ -387,6 +387,204 @@ class RetryControllerTests(unittest.TestCase):
         self.assertNotIn("SUPERSECRETKEYDATA", cleaned)
         self.assertIn("[REDACTED PRIVATE KEY]", cleaned)
         self.assertIn("Invalid key format", cleaned)
+
+    def test_parse_dry_run_defaults_to_true_for_missing_empty_or_invalid(self) -> None:
+        for truthy in (None, "", "   ", "true", "TRUE", "1", "yes", "on", "invalid", "maybe"):
+            with self.subTest(value=truthy):
+                self.assertTrue(retry.parse_dry_run(truthy))
+
+        for falsy in ("false", "FALSE", " false ", "0", "no", "off"):
+            with self.subTest(value=falsy):
+                self.assertFalse(retry.parse_dry_run(falsy))
+
+        for raw_dry_run in (None, "", "   ", "invalid"):
+            with self.subTest(controller_dry_run=raw_dry_run):
+                code, out, gh_out, calls = self.run_controller(
+                    env_overrides={"OCI_ENABLE_APPLY": "true", "OCI_RETRY_DRY_RUN": raw_dry_run},
+                )
+                self.assertEqual(code, 0)
+                self.assertIn("DRY RUN (dry_run=true)", out)
+                self.assertNotIn("disable=true", gh_out)
+                self.assertFalse(any(c[:3] == ["resource-manager", "job", "create-apply-job"] for c in calls))
+
+    def test_malformed_or_missing_stack_response_fails_closed(self) -> None:
+        bad_payloads = [
+            None,
+            {},
+            {"data": None},
+            {"data": []},
+            {"data": {}},
+            {"data": {"id": "test-stack-id"}},
+            {"data": {"id": "test-stack-id", "lifecycle-state": ""}},
+            {"data": {"id": "test-stack-id", "lifecycle-state": 123}},
+            {"data": {"id": "test-stack-id", "lifecycle-state": "INACTIVE"}},
+            {"data": {"id": "test-stack-id", "lifecycle-state": "DELETED"}},
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                def handler(args: list[str], p=payload):
+                    if args[:3] == ["resource-manager", "stack", "get"]:
+                        return p, None
+                    raise AssertionError(f"Should fail closed before {args}")
+
+                code, _, gh_out, calls = self.run_controller(
+                    env_overrides={"OCI_ENABLE_APPLY": "true", "OCI_RETRY_DRY_RUN": "false"},
+                    oci_side_effect=handler,
+                )
+                self.assertEqual(code, 1)
+                self.assertNotIn("disable=true", gh_out)
+                self.assertFalse(any(c[:3] == ["resource-manager", "job", "create-apply-job"] for c in calls))
+
+    def test_malformed_or_missing_instance_list_response_fails_closed(self) -> None:
+        bad_payloads = [
+            None,
+            {},
+            {"data": None},
+            {"data": {}},
+            {"data": "bad"},
+            {"data": ["not-a-dict"]},
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                def handler(args: list[str], p=payload):
+                    if args[:3] == ["resource-manager", "stack", "get"]:
+                        return {"data": {"id": "test-stack-id", "lifecycle-state": "ACTIVE"}}, None
+                    if args[:3] == ["compute", "instance", "list"]:
+                        return p, None
+                    raise AssertionError(f"Should fail closed before {args}")
+
+                code, _, gh_out, calls = self.run_controller(
+                    env_overrides={"OCI_ENABLE_APPLY": "true", "OCI_RETRY_DRY_RUN": "false"},
+                    oci_side_effect=handler,
+                )
+                self.assertEqual(code, 1)
+                self.assertNotIn("disable=true", gh_out)
+                self.assertFalse(any(c[:3] == ["resource-manager", "job", "create-apply-job"] for c in calls))
+
+    def test_malformed_or_missing_job_list_response_fails_closed(self) -> None:
+        bad_payloads = [
+            None,
+            {},
+            {"data": None},
+            {"data": {}},
+            {"data": "bad"},
+            {"data": ["not-a-dict"]},
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                def handler(args: list[str], p=payload):
+                    if args[:3] == ["resource-manager", "stack", "get"]:
+                        return {"data": {"id": "test-stack-id", "lifecycle-state": "ACTIVE"}}, None
+                    if args[:3] == ["compute", "instance", "list"]:
+                        return {"data": []}, None
+                    if args[:3] == ["resource-manager", "job", "list"]:
+                        return p, None
+                    raise AssertionError(f"Should fail closed before {args}")
+
+                code, _, gh_out, calls = self.run_controller(
+                    env_overrides={"OCI_ENABLE_APPLY": "true", "OCI_RETRY_DRY_RUN": "false"},
+                    oci_side_effect=handler,
+                )
+                self.assertEqual(code, 1)
+                self.assertNotIn("disable=true", gh_out)
+                self.assertFalse(any(c[:3] == ["resource-manager", "job", "create-apply-job"] for c in calls))
+
+    def test_incomplete_or_unclassifiable_jobs_fail_closed(self) -> None:
+        bad_jobs = [
+            {"id": "job-1", "lifecycle-state": "FAILED", "time-created": "2026-12-17T08:00:00Z"},
+            {"id": "job-2", "job-operation-details": "bad", "lifecycle-state": "FAILED"},
+            {"id": "job-3", "operation": "MYSTERY_OP", "lifecycle-state": "FAILED", "time-created": "2026-12-17T08:00:00Z"},
+            {"operation": "APPLY", "lifecycle-state": "FAILED", "time-created": "2026-12-17T08:00:00Z"},
+            {"id": "job-4", "operation": "APPLY", "time-created": "2026-12-17T08:00:00Z"},
+            {"id": "job-5", "operation": "APPLY", "lifecycle-state": "FAILED"},
+        ]
+        for bad_job in bad_jobs:
+            with self.subTest(bad_job=bad_job):
+                def handler(args: list[str], job=bad_job):
+                    if args[:3] == ["resource-manager", "stack", "get"]:
+                        return {"data": {"id": "test-stack-id", "lifecycle-state": "ACTIVE"}}, None
+                    if args[:3] == ["compute", "instance", "list"]:
+                        return {"data": []}, None
+                    if args[:3] == ["resource-manager", "job", "list"]:
+                        return {"data": [job]}, None
+                    raise AssertionError(f"Should fail closed before {args}")
+
+                code, _, gh_out, calls = self.run_controller(
+                    env_overrides={"OCI_ENABLE_APPLY": "true", "OCI_RETRY_DRY_RUN": "false"},
+                    oci_side_effect=handler,
+                )
+                self.assertEqual(code, 1)
+                self.assertNotIn("disable=true", gh_out)
+                self.assertFalse(any(c[:3] == ["resource-manager", "job", "create-apply-job"] for c in calls))
+
+        # Valid non-APPLY job (PLAN) should classify cleanly and not block an initial APPLY.
+        def plan_handler(args: list[str]):
+            if args[:3] == ["resource-manager", "stack", "get"]:
+                return {"data": {"id": "test-stack-id", "lifecycle-state": "ACTIVE"}}, None
+            if args[:3] == ["compute", "instance", "list"]:
+                return {"data": []}, None
+            if args[:3] == ["resource-manager", "job", "list"]:
+                return {"data": [{"id": "job-plan-1", "operation": "PLAN", "lifecycle-state": "SUCCEEDED"}]}, None
+            if args[:3] == ["resource-manager", "job", "create-apply-job"]:
+                return {"data": {"id": "job-apply-1", "lifecycle-state": "ACCEPTED"}}, None
+            raise AssertionError(f"Unexpected call: {args}")
+
+        code, out, _, calls = self.run_controller(
+            env_overrides={"OCI_ENABLE_APPLY": "true", "OCI_RETRY_DRY_RUN": "false"},
+            oci_side_effect=plan_handler,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("Apply job submitted: job-apply-1", out)
+        self.assertEqual(len([c for c in calls if c[:3] == ["resource-manager", "job", "create-apply-job"]]), 1)
+
+    def test_malformed_job_logs_response_fails_closed(self) -> None:
+        bad_logs = [{}, {"data": None}, {"data": ["not-a-dict"]}]
+        for payload in bad_logs:
+            with self.subTest(payload=payload):
+                def handler(args: list[str], p=payload):
+                    if args[:3] == ["resource-manager", "stack", "get"]:
+                        return {"data": {"id": "test-stack-id", "lifecycle-state": "ACTIVE"}}, None
+                    if args[:3] == ["compute", "instance", "list"]:
+                        return {"data": []}, None
+                    if args[:3] == ["resource-manager", "job", "list"]:
+                        return {
+                            "data": [
+                                {
+                                    "id": "job-failed-1",
+                                    "operation": "APPLY",
+                                    "lifecycle-state": "FAILED",
+                                    "time-created": "2026-12-17T08:00:00Z",
+                                }
+                            ]
+                        }, None
+                    if args[:3] == ["resource-manager", "job", "get-job-logs"]:
+                        return p, None
+                    raise AssertionError(f"Should fail closed before {args}")
+
+                code, _, gh_out, calls = self.run_controller(
+                    env_overrides={"OCI_ENABLE_APPLY": "true", "OCI_RETRY_DRY_RUN": "false"},
+                    oci_side_effect=handler,
+                )
+                self.assertEqual(code, 1)
+                self.assertNotIn("disable=true", gh_out)
+                self.assertFalse(any(c[:3] == ["resource-manager", "job", "create-apply-job"] for c in calls))
+
+    def test_run_oci_handles_empty_and_non_object_outputs(self) -> None:
+        empty_proc = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(retry.subprocess, "run", return_value=empty_proc):
+            data_list, err_list = retry.run_oci(["compute", "instance", "list"], allow_empty_list=True)
+            self.assertEqual(data_list, {"data": []})
+            self.assertIsNone(err_list)
+
+            data_obj, err_obj = retry.run_oci(["resource-manager", "stack", "get"], allow_empty_list=False)
+            self.assertIsNone(data_obj)
+            self.assertIn("empty response", err_obj or "")
+
+        array_proc = mock.Mock(returncode=0, stdout="[]", stderr="")
+        with mock.patch.object(retry.subprocess, "run", return_value=array_proc):
+            data_arr, err_arr = retry.run_oci(["resource-manager", "stack", "get"], allow_empty_list=False)
+            self.assertIsNone(data_arr)
+            self.assertIn("not an object", err_arr or "")
 
 
 if __name__ == "__main__":
