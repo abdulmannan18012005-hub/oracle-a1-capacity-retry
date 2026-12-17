@@ -1,0 +1,101 @@
+name: OCI A1 Capacity Retry
+
+"on":
+  # Best-effort five-minute polling. Offset from minute 0 to reduce top-of-hour contention.
+  # Runs at minutes 2, 7, 12, ... 57 of every hour (UTC; minute cadence is the same in PKT).
+  schedule:
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only inspect OCI state; do not create an Apply job"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: oracle-a1-capacity-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Check OCI capacity and safely retry Apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out controller
+        uses: actions/checkout@v4
+
+      - name: Install OCI CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/oci-cli-venv"
+          "$RUNNER_TEMP/oci-cli-venv/bin/python" -m pip install --disable-pip-version-check --upgrade pip
+          "$RUNNER_TEMP/oci-cli-venv/bin/python" -m pip install --disable-pip-version-check oci-cli
+          echo "$RUNNER_TEMP/oci-cli-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Configure OCI API signing-key authentication
+        shell: bash
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY_B64: ${{ secrets.OCI_PRIVATE_KEY_B64 }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+        run: |
+          set -euo pipefail
+          for name in OCI_USER_OCID OCI_TENANCY_OCID OCI_FINGERPRINT OCI_PRIVATE_KEY_B64 OCI_REGION; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required GitHub secret/variable: $name"
+              exit 1
+            fi
+          done
+
+          mkdir -p "$HOME/.oci"
+          printf '%s' "$OCI_PRIVATE_KEY_B64" | base64 --decode > "$HOME/.oci/oci_api_key.pem"
+          chmod 600 "$HOME/.oci/oci_api_key.pem"
+
+          cat > "$HOME/.oci/config" <<EOF
+          [DEFAULT]
+          user=$OCI_USER_OCID
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY_OCID
+          region=$OCI_REGION
+          key_file=$HOME/.oci/oci_api_key.pem
+          EOF
+          chmod 600 "$HOME/.oci/config"
+          unset OCI_PRIVATE_KEY_B64
+
+          oci --version
+
+      - name: Check instance and decide whether to retry
+        id: controller
+        shell: bash
+        env:
+          OCI_STACK_OCID: ${{ secrets.OCI_STACK_OCID }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          OCI_INSTANCE_DISPLAY_NAME: ${{ vars.OCI_INSTANCE_DISPLAY_NAME }}
+          OCI_RETRY_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/retry.py
+
+      - name: Disable this workflow after success or a non-retryable error
+        if: ${{ always() && steps.controller.outputs.disable == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error \
+            --request PUT \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "X-GitHub-Api-Version: 2026-03-10" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/oci-a1-capacity-retry.yml/disable"
+          echo "The scheduled retry workflow has been disabled."
